@@ -27,6 +27,7 @@ Run only ONE instance at a time (Telegram polling and the quota logic assume it)
 import asyncio
 import logging
 import os
+import sys
 import warnings
 from html import escape as html_escape
 import random
@@ -10479,7 +10480,7 @@ async def daily(update, context):
 
     rare = random.choice(rare_characters)
     common_pool = random.sample(common_characters, 2)
-    rewards = [rare, common_pool[0], common_pool[1]]
+    reward_rows = [rare, common_pool[0], common_pool[1]]
 
     reward_stamp = timestamp()
 
@@ -10502,7 +10503,7 @@ async def daily(update, context):
         # compare-and-set on last_daily so two simultaneous /daily calls cannot both pay out
         if not mongo_db.claim_daily(user_id, last_daily, DAILY_COINS, reward_stamp, session=session):
             return "already"
-        mongo_db.add_collections(user_id, [ch[0] for ch in rewards], reward_stamp, session=session)
+        mongo_db.add_collections(user_id, [ch[0] for ch in reward_rows], reward_stamp, session=session)
         return "ok"
 
     try:
@@ -10525,7 +10526,7 @@ async def daily(update, context):
         f"⚪ {common_pool[1][1]} [{common_pool[1][0]}]"
     )
 
-    for character in rewards:
+    for character in reward_rows:
         photo = character[5]
         if photo:
             try:
@@ -16058,6 +16059,10 @@ def _keepalive_loop(url, interval):
             if failures:
                 logger.info("Keep-alive ping recovered (%s)", url)
             failures = 0
+            _ka_ok = globals().get("_KA_OK", 0) + 1
+            globals()["_KA_OK"] = _ka_ok
+            if _ka_ok == 1 or _ka_ok % 36 == 0:                  # first ping, then about every 6 hours
+                logger.info("Keep-alive ping OK #%d (%s)", _ka_ok, url)
         except Exception as e:
             failures += 1
             if failures in (1, 5) or failures % 30 == 0:         # do not flood the log
@@ -16074,9 +16079,7 @@ def start_health_server():
       KEEPALIVE_INTERVAL   optional seconds between pings (default 600, allowed 60-840).
                            Set KEEPALIVE_URL=off to disable the self-ping.
     """
-    port = os.getenv("PORT")
-    if not port:
-        return
+    port = os.getenv("PORT") or "10000"          # Render sets PORT; default so the server never silently skips
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -16097,12 +16100,13 @@ def start_health_server():
     server = ThreadingHTTPServer(("0.0.0.0", int(port)), HealthHandler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="health-server", daemon=True).start()
+    logger.info("Health server listening on port %s (PORT env: %r)", port, os.getenv("PORT"))
 
     url = (os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
     if not url or url.lower() in ("off", "false", "0", "no"):
-        if not url:
-            logger.info("Keep-alive ping not started: no RENDER_EXTERNAL_URL / KEEPALIVE_URL. "
-                        "Use an external pinger (e.g. UptimeRobot) against this service's URL.")
+        logger.info("Keep-alive ping NOT started (KEEPALIVE_URL=%r, RENDER_EXTERNAL_URL=%r). "
+                    "Use an external pinger (e.g. UptimeRobot) against this service's URL.",
+                    os.getenv("KEEPALIVE_URL"), os.getenv("RENDER_EXTERNAL_URL"))
         return
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
@@ -16114,6 +16118,10 @@ def start_health_server():
     logger.info("Keep-alive ping every %d s -> %s", int(interval), url)
 
 def main():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)      # show print() lines in Render logs live
+    except Exception:
+        pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
