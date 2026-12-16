@@ -2428,7 +2428,8 @@ HELP_MODULES = {
              ("/spawnoff [group_chat_id]", "Turn the /spawn command OFF in a group; automatic spawning keeps running (PM supported)"),
              ("/autoon [group_chat_id]", "Turn automatic spawning ON in a group (PM supported)"),
              ("/autooff [group_chat_id]", "Turn automatic spawning OFF in a group; /spawn keeps working (PM supported)"),
-             ("/clearspawn", "Clear a stuck active spawn (group only)")])),
+             ("/clearspawn", "Clear a stuck active spawn (group only)"),
+             ("/spawnanime [group_chat_id]", "Choose which anime spawn in a group (in the group, or give the id in PM)")])),
         ("broadcast", "📣 Broadcast", "📣 Broadcast"),                       # opens the Broadcast / DM menu (bc:h)
         ("scouts", "🔭 Scout Mgmt", _help_page(
             "🔭 Scout Management (Owner & Executive)",
@@ -3205,6 +3206,194 @@ def _pick_old_new_mix(rows):
     return random.choice(random.choice([ordered[:mid], ordered[mid:]]))
 
 
+# ---------------------------------------------------------------------------------------------------
+# PER-GROUP ANIME SELECTION (/spawnanime - Owner, Executive)
+#   No selection = every anime spawns (the default). Applies to /spawn and automatic spawning in that group only.
+#   /callcharacter still spawns whatever the Owner asks for. All rarity limits and cooldowns stay as before.
+#   Callback data: ga:<user_id>:<chat_id>:<t|p|a>:<anime hash or page>:<page>
+# ---------------------------------------------------------------------------------------------------
+GROUP_ANIME_COLL = "group_spawn_anime_v1"          # {_id: chat_id, anime: [names]}
+GA_PAGE_SIZE = 12
+
+
+def group_anime_names(chat_id):
+    if chat_id is None:
+        return []
+    doc = _mc(GROUP_ANIME_COLL).find_one({"_id": int(chat_id)}) or {}
+    return list(doc.get("anime") or [])
+
+
+def _group_anime_keys(chat_id):
+    """Selected anime of a group as lookup keys; empty set = all anime. A read error never stops spawns."""
+    try:
+        return {str(n).strip().casefold() for n in group_anime_names(chat_id)}
+    except Exception as e:
+        print("Group anime filter load error:", e)
+        return set()
+
+
+def _anime_allowed(row, keys):
+    return not keys or str(row[2] or "").strip().casefold() in keys
+
+
+def _spawnable_anime():
+    """Anime with at least one Common/Rare/Epic character that has a photo (so a selection can always spawn)."""
+    names = {}
+    for rarity in ("Common", "Rare", "Epic"):
+        for row in get_characters_by_rarity(rarity):
+            name = str(row[2] or "").strip()
+            if name and row[5]:
+                names.setdefault(name.casefold(), name)
+    return sorted(names.values(), key=str.casefold)
+
+
+def _toggle_group_anime(chat_id, name):
+    op = "$pull" if name.casefold() in _group_anime_keys(chat_id) else "$addToSet"
+    if op == "$pull":
+        saved = [n for n in group_anime_names(chat_id) if n.strip().casefold() == name.casefold()]
+        _mc(GROUP_ANIME_COLL).update_one({"_id": int(chat_id)}, {"$pull": {"anime": {"$in": saved}}})
+    else:
+        _mc(GROUP_ANIME_COLL).update_one({"_id": int(chat_id)}, {"$addToSet": {"anime": name}}, upsert=True)
+
+
+async def _ga_allowed(user_id):
+    return is_owner(user_id) or is_executive(user_id)
+
+
+async def _ga_view(user_id, chat_id, page=0):
+    names = await asyncio.to_thread(_spawnable_anime)
+    selected = await asyncio.to_thread(group_anime_names, chat_id)
+    keys = {n.strip().casefold() for n in selected}
+    pages = max(1, -(-len(names) // GA_PAGE_SIZE))
+    page = max(0, min(page, pages - 1))
+    prefix = f"ga:{user_id}:{chat_id}"
+    buttons = [InlineKeyboardButton(("✅ " if n.casefold() in keys else "") + n,
+                                    callback_data=f"{prefix}:t:{mongo_db.anime_hash(n)}:{page}")
+               for n in names[page * GA_PAGE_SIZE:(page + 1) * GA_PAGE_SIZE]]
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    everything = InlineKeyboardButton("🌐 All anime", callback_data=f"{prefix}:a:0:{page}")
+    if pages > 1:
+        rows.append([InlineKeyboardButton("◀", callback_data=f"{prefix}:p:{(page - 1) % pages}:0"), everything,
+                     InlineKeyboardButton("▶", callback_data=f"{prefix}:p:{(page + 1) % pages}:0")])
+    else:
+        rows.append([everything])
+    shown = ", ".join(selected) if selected else "All anime"
+    if len(shown) > 3000:
+        shown = f"{len(selected)} anime selected"
+    text = (f"🎴 Anime that spawn in this group\n🆔 Group ID: {chat_id}\n\nNow: {shown}\n\n"
+            f"Tap an anime to add or remove it. Page {page + 1}/{pages}")
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def spawnanime_command(update, context):
+    """/spawnanime inside a group, or /spawnanime <group_id> in PM."""
+    msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not await _ga_allowed(user.id):
+        await safe_reply_text(msg, UNAUTHORIZED_TEXT)
+        return
+    args = list(context.args or [])
+    if chat.type in ("group", "supergroup") and not args:
+        chat_id = chat.id
+    elif chat.type == "private" and len(args) == 1 and re.fullmatch(r"-\d+", args[0]):
+        chat_id = int(args[0])
+    else:
+        await safe_reply_text(msg, "Usage: /spawnanime in the group, or /spawnanime <group_id> in my private chat.")
+        return
+    if not await is_group_approved(chat_id):
+        await safe_reply_text(msg, "⚠️ This group is not approved. Use /approve first.")
+        return
+    text, markup = await _ga_view(user.id, chat_id)
+    await safe_reply_text(msg, text, reply_markup=markup)
+    mark_success(update)
+
+
+async def spawnanime_callback(update, context):
+    query = update.callback_query
+    try:
+        _, uid, chat_id, action, arg, page = query.data.split(":")
+        uid, chat_id, page = int(uid), int(chat_id), int(page)
+        if query.from_user.id != uid:
+            await query.answer("This menu isn't yours. Use /spawnanime.", show_alert=True)
+            return
+        if not await _ga_allowed(uid):
+            await deny_callback(query)
+            return
+        if action == "t":
+            names = await asyncio.to_thread(_spawnable_anime)
+            names += await asyncio.to_thread(group_anime_names, chat_id)
+            name = next((n for n in names if mongo_db.anime_hash(n) == arg), None)
+            if name is None:
+                await query.answer("That anime is no longer available.", show_alert=True)
+                return
+            await asyncio.to_thread(_toggle_group_anime, chat_id, name)
+        elif action == "a":
+            await asyncio.to_thread(_mc(GROUP_ANIME_COLL).delete_one, {"_id": chat_id})
+        elif action == "p":
+            page = int(arg)
+        await query.answer()
+        text, markup = await _ga_view(uid, chat_id, page)
+        try:
+            await query.edit_message_text(text, reply_markup=markup)
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                raise
+    except Exception as e:
+        print("Spawn anime menu error:", repr(e))
+        try:
+            await query.answer("⚠️ Something went wrong. Please try again.", show_alert=True)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------------------------------
+# SPAWN MESSAGES DISAPPEAR AFTER 24 HOURS (the spawn post and the "character is gone" post).
+# The due time is kept in MongoDB, so a restart does not lose it. Telegram lets a bot delete its own
+# message only within 48 hours, so a delete that keeps failing is given up after that.
+# ---------------------------------------------------------------------------------------------------
+AUTODELETE_COLL = "spawn_msg_autodelete_v1"
+SPAWN_MESSAGE_TTL = 24 * 60 * 60
+
+
+async def schedule_autodelete(chat_id, message_id):
+    try:
+        await asyncio.to_thread(
+            _mc(AUTODELETE_COLL).update_one, {"_id": f"{chat_id}:{message_id}"},
+            {"$set": {"chat_id": int(chat_id), "message_id": int(message_id),
+                      "delete_at": time.time() + SPAWN_MESSAGE_TTL}}, upsert=True)
+    except Exception as e:                      # never break a spawn over this
+        print("Auto-delete schedule error:", e)
+
+
+async def autodelete_tick(bot):
+    now = time.time()
+    due = await asyncio.to_thread(
+        lambda: list(_mc(AUTODELETE_COLL).find({"delete_at": {"$lte": now}}).sort("delete_at", 1).limit(100)))
+    for doc in due:
+        try:
+            await bot.delete_message(chat_id=doc["chat_id"], message_id=doc["message_id"])
+        except (BadRequest, Forbidden, ChatMigrated):
+            pass                                # already gone / bot removed: nothing left to do
+        except Exception as e:                  # temporary (network, flood limit): try again later
+            print("Auto-delete error:", e)
+            if now - doc["delete_at"] < SPAWN_MESSAGE_TTL:
+                await asyncio.to_thread(_mc(AUTODELETE_COLL).update_one, {"_id": doc["_id"]},
+                                        {"$set": {"delete_at": now + 300}})
+                continue
+        await asyncio.to_thread(_mc(AUTODELETE_COLL).delete_one, {"_id": doc["_id"]})
+        await asyncio.sleep(0.05)
+
+
+async def autodelete_loop(app):
+    while True:
+        try:
+            await autodelete_tick(app.bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print("Auto-delete loop error; recovering:", e)
+        await asyncio.sleep(60)
+
+
 def _choose_unlimited_fallback_character(excluded_codes=None, chat_id=None, allow_recent=False, require_photo=False):
     """Emergency picker: always prefer an unused Common/Rare/Epic character."""
     excluded = {str(code) for code in (excluded_codes or set())}
@@ -3213,9 +3402,11 @@ def _choose_unlimited_fallback_character(excluded_codes=None, chat_id=None, allo
             excluded.update(get_recent_global_spawn_codes(chat_id))
         except Exception as e:
             print("Fallback recent-spawn lookup error:", e)
+    anime_keys = _group_anime_keys(chat_id)
     rows = [row for rarity in ("Common", "Rare", "Epic")
             for row in get_characters_by_rarity(rarity)
-            if str(row[0]) not in excluded and (not require_photo or spawn_photo_ok(row))]
+            if str(row[0]) not in excluded and (not require_photo or spawn_photo_ok(row))
+            and _anime_allowed(row, anime_keys)]
     if not rows and not allow_recent:
         return _choose_unlimited_fallback_character(excluded_codes, chat_id, True, require_photo)
     if not rows:
@@ -3232,9 +3423,10 @@ def choose_character(chat_id, excluded_codes=None, app=None, respect_daily_limit
         excluded.update(get_daily_random_spawn_limited_codes(chat_id, app))
     excluded.update(get_recent_global_spawn_codes(chat_id))
     cooldowns = _group_cooldowns(chat_id)
+    anime_keys = _group_anime_keys(chat_id)
 
     def available_rows(rarity):
-        rows = [row for row in get_characters_by_rarity(rarity) if str(row[0]) not in excluded and (not require_photo or spawn_photo_ok(row))]
+        rows = [row for row in get_characters_by_rarity(rarity) if str(row[0]) not in excluded and (not require_photo or spawn_photo_ok(row)) and _anime_allowed(row, anime_keys)]
         if rarity in _HIGH_RARITIES:
             return rows
         return _apply_group_cooldown(rows, cooldowns)
@@ -3326,6 +3518,8 @@ async def send_spawn(chat_id, context, character):
         if failed_spawn:
             await cancel_spawn_expiry_task(failed_spawn)
         raise RuntimeError(f"Spawn message could not be delivered: {last_error}")
+
+    await schedule_autodelete(chat_id, sent_message.message_id)
 
     active_spawn = active.get(chat_id)
     if active_spawn is not None:
@@ -14367,10 +14561,11 @@ async def send_expiry_notice(app, chat_id, spawn):
         text = format_expiry_notice(spawn)
         for attempt in range(3):
             try:
-                await asyncio.wait_for(
+                gone = await asyncio.wait_for(
                     app.bot.send_message(chat_id=chat_id, text=text),
                     timeout=15,
                 )
+                await schedule_autodelete(chat_id, gone.message_id)
                 (await asyncio.to_thread(mark_spawn_expiry_notified, history_id))
                 return True
             except ChatMigrated as e:
@@ -14956,6 +15151,7 @@ COMMANDS = {
     "scouts": "View the Scout list",
     "cancel": "Cancel current action",
     "rules": "View the bot usage rules (add 'noformat' for raw text)",
+    "spawnanime": "Owner/Executive: choose which anime spawn in a group (PM: /spawnanime <group_id>)",
 
     "callcharacter": "Owner: spawn a specific character; PM asks character then Group ID (no cooldown)",
     "clearspawn": "Owner/Executive/Scout: remove a stuck active spawn (group only)",
@@ -15225,6 +15421,8 @@ async def startup_init(app):
             spawn_expiry_loop(app),
             name="spawn-expiry-loop",
         )
+        app.bot_data["autodelete_task"] = asyncio.create_task(
+            autodelete_loop(app), name="spawn-autodelete-loop")
         app.bot_data["auto_spawn_task"] = asyncio.create_task(
             auto_spawn_loop(app),
             name="auto-spawn-loop",
@@ -15330,6 +15528,7 @@ async def post_shutdown(app):
     for key, label in (
         ("spawn_expiry_task", "Spawn expiry"),
         ("auto_spawn_task", "Auto-spawn"),
+        ("autodelete_task", "Spawn auto-delete"),
         ("event_redeem_task", "Event/redeem expiry"),
         ("deleted_sweep_task", "Deleted-account sweep"),
         ("log_worker_task", "Log channel worker"),
@@ -15852,6 +16051,7 @@ EXECUTIVE_COMMANDS = {
     "setrange", "delrange", "range", "ranges", "freecode", "freecodes", "nextcode",      # anime code ranges (Owner + Executive)
     "editcode",                                                                          # change a character's code directly
     "fillranges", "undocodes", "editrange", "reviewphotos",                                              # move characters into their ranges / undo that / grow a range
+    "spawnanime",
 } | badge_banner.STAFF_COMMANDS | fusion.WEAPON_STAFF_COMMANDS
 SCOUT_COMMANDS = {
     "addcharacter", "addphoto", "editphoto", "editcharacter", "edit", "clearspawn", "notifications", "notificationoff", "notificationon",
@@ -15892,6 +16092,8 @@ def register_executive_commands(app):
     app.add_handler(CommandHandler("btransfer", block_transfer_pair))
     app.add_handler(CommandHandler("unbtransfer", unblock_transfer_pair))
     app.add_handler(CommandHandler("clearspawn", clearspawn))
+    app.add_handler(CommandHandler("spawnanime", spawnanime_command))
+    app.add_handler(CallbackQueryHandler(spawnanime_callback, pattern=r"^ga:"))
 
     edit_conv = ConversationHandler(
         entry_points=[
