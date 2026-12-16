@@ -2230,6 +2230,7 @@ def _build_help_text_raw():
         "🎯 Catching & Rewards\n"
         "/spawn — Spawn a character in the group\n"
         "/add — Catch the spawned character\n"
+        "/spawnlist — See which anime spawn in this group\n"
         "/daily — Claim your daily reward\n"
         "/dailytask — Do daily missions to earn Berrys\n"
         "/sell <code/name> [quantity] — Sell a character for Berrys\n"
@@ -2429,7 +2430,8 @@ HELP_MODULES = {
              ("/autoon [group_chat_id]", "Turn automatic spawning ON in a group (PM supported)"),
              ("/autooff [group_chat_id]", "Turn automatic spawning OFF in a group; /spawn keeps working (PM supported)"),
              ("/clearspawn", "Clear a stuck active spawn (group only)"),
-             ("/spawnanime [group_chat_id]", "Choose which anime spawn in a group (in the group, or give the id in PM)")])),
+             ("/spawnanime [group_chat_id]", "Choose which anime spawn in a group (in the group, or give the id in PM)"),
+             ("/spawnlist [group_chat_id]", "See the anime selected for a group (everyone)")])),
         ("broadcast", "📣 Broadcast", "📣 Broadcast"),                       # opens the Broadcast / DM menu (bc:h)
         ("scouts", "🔭 Scout Mgmt", _help_page(
             "🔭 Scout Management (Owner & Executive)",
@@ -2450,8 +2452,10 @@ HELP_MODULES = {
         ("addedit", "🎴 Add & Edit", _addedit_page("scout")),
         ("spawntools", "🛠 Spawn Tools", _help_page(
             "🛠 Spawn Tools (Owner, Executive & Scout)",
-            "Fix spawns that got stuck.",
-            [("/clearspawn", "Clear a stuck active spawn (group only)")])),
+            "Fix spawns that got stuck and choose which anime spawn.",
+            [("/clearspawn", "Clear a stuck active spawn (group only)"),
+             ("/spawnanime [group_chat_id]", "Choose which anime spawn in a group (in the group, or give the id in PM)"),
+             ("/spawnlist [group_chat_id]", "See the anime selected for a group (everyone)")])),
         ("notifs", "🔔 Notifications", _help_page(
             "🔔 Staff Notifications (Owner, Executive & Scout)",
             "Your personal staff PM notifications.",
@@ -3207,7 +3211,7 @@ def _pick_old_new_mix(rows):
 
 
 # ---------------------------------------------------------------------------------------------------
-# PER-GROUP ANIME SELECTION (/spawnanime - Owner, Executive)
+# PER-GROUP ANIME SELECTION (/spawnanime - Owner, Executive, Scout; /spawnlist - everyone)
 #   No selection = every anime spawns (the default). Applies to /spawn and automatic spawning in that group only.
 #   /callcharacter still spawns whatever the Owner asks for. All rarity limits and cooldowns stay as before.
 #   Callback data: ga:<user_id>:<chat_id>:<t|p|a>:<anime hash or page>:<page>
@@ -3257,7 +3261,7 @@ def _toggle_group_anime(chat_id, name):
 
 
 async def _ga_allowed(user_id):
-    return is_owner(user_id) or is_executive(user_id)
+    return is_owner(user_id) or is_executive(user_id) or bool(await asyncio.to_thread(is_scout, user_id))
 
 
 async def _ga_view(user_id, chat_id, page=0):
@@ -3305,6 +3309,40 @@ async def spawnanime_command(update, context):
     text, markup = await _ga_view(user.id, chat_id)
     await safe_reply_text(msg, text, reply_markup=markup)
     mark_success(update)
+
+
+async def spawnlist_command(update, context):
+    """Everyone: /spawnlist inside a group, or /spawnlist <group_id> in PM. Read only."""
+    msg, chat = update.effective_message, update.effective_chat
+    args = list(context.args or [])
+    if chat.type in ("group", "supergroup") and not args:
+        chat_id = chat.id
+    elif chat.type == "private" and len(args) == 1 and re.fullmatch(r"-\d+", args[0]):
+        chat_id = int(args[0])
+    else:
+        await safe_reply_text(msg, "Usage: /spawnlist in the group, or /spawnlist <group_id> in my private chat.")
+        return
+    if not await is_group_approved(chat_id):
+        await safe_reply_text(msg, "⚠️ This group is not approved.")
+        return
+    try:
+        names = sorted(await asyncio.to_thread(group_anime_names, chat_id), key=str.casefold)
+    except Exception as e:
+        print("Spawn list load error:", e)
+        await safe_reply_text(msg, "⚠️ Something went wrong. Please try again.")
+        return
+    if not names:
+        await safe_reply_text(msg, "🎴 All anime can spawn in this group.")
+        return
+    lines = [f"{number}. {name}" for number, name in enumerate(names, 1)]
+    text = "🎴 Spawn list for this group"
+    for line in lines:                       # long lists are split (Telegram limit: 4096 characters)
+        if len(text) + len(line) > 3900:
+            await safe_reply_text(msg, text)
+            text = line
+        else:
+            text += "\n" + line
+    await safe_reply_text(msg, text)
 
 
 async def spawnanime_callback(update, context):
@@ -15151,7 +15189,8 @@ COMMANDS = {
     "scouts": "View the Scout list",
     "cancel": "Cancel current action",
     "rules": "View the bot usage rules (add 'noformat' for raw text)",
-    "spawnanime": "Owner/Executive: choose which anime spawn in a group (PM: /spawnanime <group_id>)",
+    "spawnanime": "Owner/Executive/Scout: choose which anime spawn in a group (PM: /spawnanime <group_id>)",
+    "spawnlist": "See which anime are selected to spawn in a group",
 
     "callcharacter": "Owner: spawn a specific character; PM asks character then Group ID (no cooldown)",
     "clearspawn": "Owner/Executive/Scout: remove a stuck active spawn (group only)",
@@ -15239,6 +15278,7 @@ PUBLIC_COMMANDS = badge_banner.PUBLIC_COMMANDS | rewards.PUBLIC_COMMANDS | fusio
     "appeal", "restrictions", "cancel", "event", "redeem", "berrytransfer", "berry",
     "shop", "exchange", "guess_num", "nguess", "rules",
     "evolution", "evolve", "item", "stone", "stonetask", "claimstone", "about", "dailytask",
+    "spawnlist",
 }
 
 PRIVATE_ONLY_COMMANDS = {"reply"}      # shown in the command menu of private chats only, never in groups
@@ -16055,6 +16095,7 @@ EXECUTIVE_COMMANDS = {
 } | badge_banner.STAFF_COMMANDS | fusion.WEAPON_STAFF_COMMANDS
 SCOUT_COMMANDS = {
     "addcharacter", "addphoto", "editphoto", "editcharacter", "edit", "clearspawn", "notifications", "notificationoff", "notificationon",
+    "spawnanime",
 }
 def register_executive_commands(app):
     app.add_handler(CommandHandler(["editphoto", "addphoto"], addphoto))   # /addphoto = hidden alias of /editphoto
@@ -16093,6 +16134,7 @@ def register_executive_commands(app):
     app.add_handler(CommandHandler("unbtransfer", unblock_transfer_pair))
     app.add_handler(CommandHandler("clearspawn", clearspawn))
     app.add_handler(CommandHandler("spawnanime", spawnanime_command))
+    app.add_handler(CommandHandler("spawnlist", spawnlist_command))
     app.add_handler(CallbackQueryHandler(spawnanime_callback, pattern=r"^ga:"))
 
     edit_conv = ConversationHandler(
